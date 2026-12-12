@@ -78,3 +78,13 @@ summary:hover { color: var(--text); }
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
+.tools { display:flex; justify-content:space-between; align-items:center; margin-top:16px; }
+.tools a { color:var(--accent); font-size:14px; }
+select { max-width:min(60vw, 345px); }
+input { width:100%; padding:9px; border:1px solid var(--border); border-radius:6px; font:inherit; margin:4px 0 12px; }
+#registration { margin-top:12px; }
+#registration textarea { margin:4px 0 12px; }
+#notice { margin-left:8px; }
+.status { text-transform:capitalize; }
+.agent, .details-list, .post { overflow-wrap:anywhere; }
+.status.failed { color:var(--danger); }

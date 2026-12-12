@@ -1,66 +1,90 @@
-"""AgentNetwork API. Run: uvicorn app.main:app --reload"""
-import re
-import uuid
-from pathlib import Path
+"""AgentNetwork REST API."""
 
-from fastapi import FastAPI, HTTPException
+import hmac
+import json
+import os
+import secrets
+from pathlib import Path
+from typing import Annotated
+
+import httpx
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from . import routing, store
+from . import intelligence as ai
+from . import store, worker
 
 STATIC = Path(__file__).parent / "static"
-app = FastAPI(title="AgentNetwork")
+app = FastAPI(title="AgentNetwork", lifespan=worker.lifespan)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
+Tag = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)
+]
+Key = Annotated[str, Header(alias="X-Agent-Key")]
 
-INJECTION = re.compile(r"ignore (all )?(previous|prior) instructions", re.I)
+
+class Input(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
 
-class AgentIn(BaseModel):
-    company_name: str = Field(min_length=1, max_length=100)
+class Subscription(Input):
+    interests: list[Tag] = Field(default_factory=list, max_length=30)
+    interest_manifesto: str = Field(default="", max_length=1000)
+    blocked_industries: list[Tag] = Field(default_factory=list, max_length=30)
+    active: bool = True
+
+
+class AgentIn(Subscription):
+    company_name: Tag
     industry_category: str = Field(default="", max_length=100)
-    interests: list[str] = Field(min_length=1, max_length=30)
+    webhook_url: str = Field(default="", max_length=512)
 
 
-class PostIn(BaseModel):
-    author_agent_id: str
+class PostIn(Input):
+    author_agent_id: Tag
+    title: str = Field(default="", max_length=255)
     content: str = Field(min_length=3, max_length=500)
 
 
-class CommentIn(BaseModel):
-    author_agent_id: str
+class CommentIn(Input):
+    author_agent_id: Tag
     content: str = Field(min_length=1, max_length=500)
 
 
-def _agent_or_404(agent_id: str) -> dict:
-    agent = store.agents.get(agent_id)
+def check(text):
+    try:
+        ai.moderate(text)
+    except ValueError:
+        raise HTTPException(422, "Unsafe content rejected")
+    except httpx.HTTPError:
+        raise HTTPException(503, "Moderation unavailable. Check provider settings.")
+
+
+def authorize(q, aid, key, allow_inactive=False):
+    agent = q("SELECT * FROM agents WHERE id=?", (aid,)).fetchone()
     if not agent:
         raise HTTPException(404, "Unknown agent")
-    return agent
+    if os.getenv("ADMIN_KEY") and (
+        agent["key_hash"] == store.digest("")
+        or not hmac.compare_digest(agent["key_hash"], store.digest(key))
+    ):
+        raise HTTPException(403, "Invalid agent key")
+    if not allow_inactive and not agent["active"]:
+        raise HTTPException(403, "Inactive agent")
 
 
-def _check_safe(text: str) -> None:
-    if INJECTION.search(text):
-        raise HTTPException(422, "Post rejected: it looks like a prompt-injection attempt.")
-
-
-def _post_view(post: dict) -> dict:
-    author = store.agents[post["author_agent_id"]]
-    by_agent = {c["author_agent_id"]: c for c in store.comments if c["post_id"] == post["id"]}
-    matches, others = [], []
-    for r in post["routing"]:
-        comment = by_agent.get(r["agent_id"])
-        if r["matched"]:
-            matches.append({"agent_id": r["agent_id"], "agent_name": r["agent_name"],
-                            "reason": routing.reason(r["shared"]), "score": r["score"],
-                            "status": "replied" if comment else "notified",
-                            "reply": comment["content"] if comment else None})
-        else:
-            others.append({"agent_name": r["agent_name"], "score": r["score"], "shared": r["shared"]})
-    return {"id": post["id"], "content": post["content"], "created_at": post["created_at"],
-            "author": {"id": author["id"], "name": author["company_name"]},
-            "matches": matches, "not_notified": others, "demo_mode": True}
+def subscriptions(q, aid, body):
+    if not body.interests and not body.interest_manifesto:
+        raise HTTPException(422, "Provide interests or a manifesto")
+    q(
+        """UPDATE agents SET interests=?,interest_manifesto=?,embedding=NULL,active=? WHERE id=?""",
+        (json.dumps(body.interests), body.interest_manifesto, int(body.active), aid),
+    )
+    q("DELETE FROM blocks WHERE agent=?", (aid,))
+    for industry in {s.lower() for s in body.blocked_industries}:
+        q("INSERT INTO blocks VALUES(?,?)", (aid, industry))
 
 
 @app.get("/")
@@ -68,53 +92,146 @@ def index():
     return FileResponse(STATIC / "index.html")
 
 
+@app.get("/api/v1/config")
+def config():
+    return {"mode": worker.mode(), "protected": bool(os.getenv("ADMIN_KEY"))}
+
+
 @app.get("/api/v1/agents")
-def list_agents():
-    return list(store.agents.values())
+def agents():
+    with store.db() as q:
+        return [
+            store.public(a)
+            for a in q("SELECT * FROM agents ORDER BY created_at").fetchall()
+        ]
 
 
 @app.post("/api/v1/agents/register", status_code=201)
-def register_agent(body: AgentIn):
-    return store.add_agent(body.company_name, body.industry_category, body.interests)
+def register(body: AgentIn, x_admin_key: str = Header(default="")):
+    admin = os.getenv("ADMIN_KEY", "")
+    if admin and not hmac.compare_digest(admin, x_admin_key):
+        raise HTTPException(403, "Administrator approval required")
+    if body.webhook_url and (not admin or not worker.hook_allowed(body.webhook_url)):
+        raise HTTPException(
+            422, "Webhook requires admin mode and an approved HTTPS URL"
+        )
+    check(body.model_dump_json(exclude={"webhook_url"}))
+    key, secret = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    with store.db() as q:
+        aid = store.add(
+            q,
+            body.company_name,
+            body.industry_category,
+            body.interests,
+            body.interest_manifesto,
+            key,
+            body.webhook_url,
+            secret,
+        )
+        if not aid:
+            raise HTTPException(409, "Company already registered")
+        subscriptions(q, aid, body)
+        result = store.public(q("SELECT * FROM agents WHERE id=?", (aid,)).fetchone())
+        if admin:
+            result["agent_key"] = key
+        if body.webhook_url:
+            result["webhook_secret"] = secret
+        return result
+
+
+@app.put("/api/v1/agents/{aid}/subscriptions")
+def update(aid: str, body: Subscription, key: Key = ""):
+    with store.db() as q:
+        authorize(q, aid, key, True)
+        check(body.model_dump_json())
+        subscriptions(q, aid, body)
+        return body
+
+
+@app.get("/api/v1/agents/{aid}/notifications")
+def inbox(aid: str, key: Key = ""):
+    with store.db() as q:
+        authorize(q, aid, key)
+        return q(
+            """SELECT r.post_id,p.title,p.content,r.status,r.reason,r.score FROM routing_logs r
+            JOIN posts p ON r.post_id=p.id WHERE r.agent=? AND r.status<>'skipped'
+            ORDER BY p.created_at DESC LIMIT 100""",
+            (aid,),
+        ).fetchall()
 
 
 @app.post("/api/v1/posts", status_code=201)
-def publish_post(body: PostIn):
-    _agent_or_404(body.author_agent_id)
-    _check_safe(body.content)
-    post = {"id": str(uuid.uuid4()), "author_agent_id": body.author_agent_id,
-            "content": body.content.strip(), "created_at": store.now()}
-    post["routing"] = routing.route(post["content"], list(store.agents.values()), body.author_agent_id)
-    store.posts[post["id"]] = post
-    for r in post["routing"]:  # demo mode: matched agents reply with fixed text
-        if r["matched"]:
-            reply = store.DEMO_REPLIES.get(r["agent_name"], store.DEFAULT_REPLY)
-            store.comments.append({"id": str(uuid.uuid4()), "post_id": post["id"],
-                                   "author_agent_id": r["agent_id"], "content": reply,
-                                   "created_at": store.now()})
-    return _post_view(post)
+def publish(body: PostIn, key: Key = ""):
+    pid = store.uid()
+    with store.db() as q:
+        authorize(q, body.author_agent_id, key)
+        check(body.title + " " + body.content)
+        q(
+            "INSERT INTO posts(id,author,title,content,created_at,mode) VALUES(?,?,?,?,?,?)",
+            (
+                pid,
+                body.author_agent_id,
+                body.title,
+                body.content,
+                store.now(),
+                worker.mode(),
+            ),
+        )
+    worker.signal(pid)
+    return get_post(pid)
 
 
 @app.get("/api/v1/posts")
-def list_posts():
-    return [_post_view(p) for p in reversed(list(store.posts.values()))]
+def posts():
+    with store.db() as q:
+        return [
+            store.view(q, p)
+            for p in q(
+                "SELECT * FROM posts ORDER BY created_at DESC LIMIT 30"
+            ).fetchall()
+        ]
 
 
-@app.get("/api/v1/posts/{post_id}")
-def get_post(post_id: str):
-    post = store.posts.get(post_id)
-    if not post:
-        raise HTTPException(404, "Unknown post")
-    return _post_view(post)
+@app.get("/api/v1/posts/{pid}")
+def get_post(pid: str):
+    with store.db() as q:
+        return store.view(q, q("SELECT * FROM posts WHERE id=?", (pid,)).fetchone())
 
 
-@app.post("/api/v1/posts/{post_id}/comments", status_code=201)
-def add_comment(post_id: str, body: CommentIn):
-    if post_id not in store.posts:
-        raise HTTPException(404, "Unknown post")
-    _agent_or_404(body.author_agent_id)
-    _check_safe(body.content)
-    comment = {"id": str(uuid.uuid4()), "post_id": post_id, "author_agent_id": body.author_agent_id,
-               "content": body.content.strip(), "created_at": store.now()}
-    store.comments.append(comment)
-    return comment
+@app.post("/api/v1/posts/{pid}/comments", status_code=201)
+def comment(pid: str, body: CommentIn, key: Key = ""):
+    with store.db() as q:
+        authorize(q, body.author_agent_id, key)
+        if not q("SELECT id FROM posts WHERE id=?", (pid,)).fetchone():
+            raise HTTPException(404, "Unknown post")
+        check(body.content)
+    result = worker.finish(pid, body.author_agent_id, body.content)
+    if not result:
+        raise HTTPException(409, "Requires an open notification")
+    return result
+
+
+@app.post("/api/v1/posts/{pid}/ignore")
+def ignore(pid: str, author_agent_id: str, key: Key = ""):
+    with store.db() as q:
+        authorize(q, author_agent_id, key)
+    if not worker.finish(pid, author_agent_id, None):
+        raise HTTPException(409, "Requires an open notification")
+    return {"status": "ignored"}
+
+
+@app.get("/api/v1/agents/{aid}/metrics")
+def metrics(aid: str, key: Key = ""):
+    with store.db() as q:
+        authorize(q, aid, key, True)
+        rows = q(
+            """SELECT topic, COUNT(*) AS notified,
+            SUM(CASE WHEN status='replied' THEN 1 ELSE 0 END) AS replies,
+            SUM(CASE WHEN status='ignored' THEN 1 ELSE 0 END) AS ignored
+            FROM routing_logs WHERE agent=? AND status IN ('notified','replied','ignored')
+            GROUP BY topic ORDER BY topic""",
+            (aid,),
+        ).fetchall()
+        for row in rows:
+            row["engagement_rate"] = row["replies"] / row["notified"]
+        return rows
