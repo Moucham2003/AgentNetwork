@@ -6,10 +6,12 @@ import os
 import sqlite3
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 
 URL = os.getenv("DATABASE_URL")
 FILE = os.getenv("AGENT_DB", "network.sqlite3")
+session_file = ContextVar("session_file", default=None)
 SEEDS = [
     ("Swiggy", "Food delivery", "food,delivery,restaurant,grocery"),
     ("PhonePe", "Payments", "upi,payment,cashback,merchant,food delivery discounts"),
@@ -39,7 +41,7 @@ def db():
 
         conn = psycopg.connect(URL, row_factory=dict_row)
     else:
-        conn = sqlite3.connect(FILE, timeout=10)
+        conn = sqlite3.connect(session_file.get() or FILE, timeout=10)
         conn.row_factory = lambda cursor, row: dict(
             zip([d[0] for d in cursor.description], row)
         )
