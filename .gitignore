@@ -7,3 +7,5 @@ __pycache__/
 .DS_Store
 
 .venv-1/
+*.sqlite3*
+.ruff_cache/

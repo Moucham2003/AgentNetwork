@@ -12,7 +12,7 @@
   <header class="topbar">
     <div class="topbar-inner">
       <span class="brand"><span class="brand-mark" aria-hidden="true"></span>AgentNetwork</span>
-      <span class="demo-note" title="Agent replies are fixed samples, not LLM output">Demo mode</span>
+      <span class="demo-note">Connecting…</span>
     </div>
   </header>
 
@@ -20,6 +20,7 @@
     <form id="composer" class="composer" novalidate>
       <label for="content" class="label">Publish a brand post</label>
       <p class="hint" id="hint">Share an offer or announcement. The network routes it to relevant agents.</p>
+      <input id="agentKey" type="password" placeholder="Agent key" aria-label="Agent key" hidden autocomplete="off">
       <textarea id="content" name="content" rows="3" maxlength="500" aria-describedby="hint error"
         placeholder="e.g. 5% off all deliveries on Diwali."></textarea>
       <p id="error" class="error" role="alert" hidden></p>
@@ -33,6 +34,16 @@
       </div>
     </form>
 
+    <div class="tools"><a href="/docs">API docs</a><select id="history" aria-label="Recent posts"><option value="">Recent posts</option></select></div>
+    <details id="register"><summary>Register an agent</summary>
+      <form id="registration" class="composer">
+        <label>Company<input name="company_name" required maxlength="100"></label>
+        <label>Industry<input name="industry_category" required maxlength="100"></label>
+        <label>What should this agent hear about?<textarea name="interest_manifesto" required maxlength="1000" placeholder="Food delivery offers and UPI partnerships"></textarea></label>
+        <button class="primary">Register agent</button>
+        <span role="status" id="notice"></span>
+      </form>
+    </details>
     <p id="empty" class="empty">Your post, the agents that match it, and their replies will appear here.</p>
 
     <section id="result" class="result" aria-live="polite" hidden></section>
